@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ ! -f .env ]; then
-  echo "Missing .env. Create it from the template in README.md (Configure the application) and add your Claude and/or Copilot token."
+  echo "Missing .env. Create it from the template in README.md (Configure the application) and add your Groq and/or Gemini API key."
   exit 1
 fi
 

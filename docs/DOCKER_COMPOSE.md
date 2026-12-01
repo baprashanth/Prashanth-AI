@@ -5,7 +5,7 @@
 - Docker Engine or Docker Desktop
 - Docker Compose v2
 - Internet connection
-- An Anthropic API key (Claude Haiku) and/or a GitHub Copilot token and URL
+- A Groq API key and/or a Google Gemini API key (a Groq key is also used for speech-to-text)
 
 ## 1. Configure `.env`
 
@@ -13,12 +13,11 @@ Create `.env` in the project root using the template in the README section
 "Configure the application", then set at least one model:
 
 ```env
-# Claude Haiku
-ANTHROPIC_API_KEY=your_actual_key
+# Groq (default model, also used for speech-to-text)
+GROQ_API_KEY=your_groq_key
 
-# GitHub Copilot
-COPILOT_API_URL=https://api.githubcopilot.com
-COPILOT_TOKEN=your_actual_token
+# Gemini
+GEMINI_API_KEY=your_gemini_key
 ```
 
 ## 2. Build and run

@@ -1041,17 +1041,6 @@
     }
 
 
-    .toggle-row input[type="range"] {
-      flex: 0 1 150px;
-
-      min-width: 90px;
-
-      accent-color: var(--blue);
-
-      cursor: pointer;
-    }
-
-
     .toggle-row input[type="checkbox"]:disabled {
       opacity: 0.5;
       cursor: not-allowed;
@@ -2035,6 +2024,12 @@
       speech recognition may not work in this window; typed questions are available.
     </div>
 
+    <div id="protectedWarning" hidden style="margin: 16px 0; padding: 14px; border: 1px solid #d97706; border-radius: 12px; background: #fffbeb; color: #78350f;">
+      Capture protection depends on Windows and your sharing app. Test this window
+      with another participant before showing sensitive content. This URL alone
+      does not enable protection.
+    </div>
+
     <!-- =====================================================
          TOP NAV
     ====================================================== -->
@@ -2056,6 +2051,10 @@
 
 
       <div class="topbar-right">
+
+        <button id="protectedBrowser" class="badge" type="button">
+          Open protected Chrome
+        </button>
 
         <div
           id="connBadge"
@@ -2190,12 +2189,12 @@
             class="source-select"
           >
 
-            <option value="claude" selected>
-              Claude Haiku
+            <option value="groq" selected>
+              Groq
             </option>
 
-            <option value="copilot">
-              GitHub Copilot
+            <option value="gemini">
+              Gemini
             </option>
 
           </select>
@@ -2223,22 +2222,6 @@
           </select>
 
           <div class="toggle-row">
-            <label for="pauseRange">
-              Wait after speaker stops:
-              <span id="pauseValue">3</span> s
-            </label>
-
-            <input
-              id="pauseRange"
-              type="range"
-              min="1"
-              max="10"
-              step="0.5"
-              value="3"
-            />
-          </div>
-
-          <div class="toggle-row">
             <label for="speakToggle">
               Speak answers (AI voice)
             </label>
@@ -2263,9 +2246,9 @@
             <strong>Also share tab audio</strong>.
             Only that tab is heard — your microphone is
             never used and nothing is spoken back into
-            the call. Speech is turned into text by the
-            browser (Chrome or Edge), then answered by
-            the AI model selected above.
+            the call. Each spoken question is recorded,
+            turned into text, then answered by the AI
+            model selected above.
           </div>
 
         </div>

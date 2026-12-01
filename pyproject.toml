@@ -1,12 +1,11 @@
 [project]
 name = "devops-shack-voiceops-assistant"
 version = "1.0.0"
-description = "DevOps Shack voice assistant for local DevOps learning and read-only diagnostics, answered by Claude Haiku or GitHub Copilot."
+description = "DevOps Shack voice assistant for local DevOps learning and read-only diagnostics, answered by Groq or Google Gemini."
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
-    "anthropic>=2.14",
     "openai>=3.60",
     "python-dotenv>=1.0",
     "websockets>=13",

@@ -1,18 +1,22 @@
-"""LLM providers for the VoiceOps assistant: Claude Haiku and GitHub Copilot.
+"""LLM providers for the VoiceOps assistant: Groq and Google Gemini.
 
-Every credential, URL and model name is read from the environment (.env):
+Both are called through their OpenAI-compatible chat-completions API. Every
+credential, URL and model name is read from the environment (.env):
 
-Claude Haiku (Anthropic SDK)
-    ANTHROPIC_API_KEY     API key (or ANTHROPIC_AUTH_TOKEN for a bearer-token gateway)
-    ANTHROPIC_BASE_URL    API URL; leave unset for https://api.anthropic.com
-    HAIKU_MODEL           default claude-haiku-5-5
-    HAIKU_EFFORT          low | medium | high | none (default low; none omits the setting)
+Groq (default)
+    GROQ_API_KEY            API key
+    GROQ_API_URL            default https://api.groq.com/openai/v1
+    GROQ_MODEL              default openai/gpt-oss-120b
+    GROQ_REASONING_EFFORT   optional: low | medium | high
 
-GitHub Copilot (any OpenAI-compatible chat-completions endpoint)
-    COPILOT_TOKEN         bearer token
-    COPILOT_API_URL       base URL; "/chat/completions" is appended to it
-    COPILOT_MODEL         model name the endpoint serves
-    COPILOT_EXTRA_HEADERS optional JSON object of extra request headers
+    The older names COPILOT_TOKEN, COPILOT_API_URL and COPILOT_MODEL are still
+    read when the GROQ_* ones are not set.
+
+Gemini
+    GEMINI_API_KEY          API key from Google AI Studio (GOOGLE_API_KEY also works)
+    GEMINI_API_URL          default https://generativelanguage.googleapis.com/v1beta/openai/
+    GEMINI_MODEL            default gemini-3.8-flash
+    GEMINI_REASONING_EFFORT optional: low | medium | high
 """
 
 from __future__ import annotations
@@ -20,10 +24,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from functools import lru_cache
 from typing import Any, Awaitable, Callable
 
-import anthropic
+import httpx2
 import openai
 
 from app.tools import TOOL_DECLARATIONS, dispatch_tool
@@ -31,52 +34,84 @@ from app.tools import TOOL_DECLARATIONS, dispatch_tool
 OnText = Callable[[str], Awaitable[None]]
 OnTool = Callable[[dict], Awaitable[None]]
 
-PROVIDER_LABELS = {
-    "claude": "Claude Haiku",
-    "copilot": "GitHub Copilot",
+# For each provider: its UI label, and for every setting the environment
+# variables to look in (first one that is set wins) and the default.
+PROVIDERS: dict[str, dict[str, Any]] = {
+    "groq": {
+        "label": "Groq",
+        "token": (("GROQ_API_KEY", "COPILOT_TOKEN"), ""),
+        "url": (("GROQ_API_URL", "COPILOT_API_URL"), "https://api.groq.com/openai/v1"),
+        "model": (("GROQ_MODEL", "COPILOT_MODEL"), "openai/gpt-oss-120b"),
+        "effort": (("GROQ_REASONING_EFFORT",), ""),
+    },
+    "gemini": {
+        "label": "Gemini",
+        "token": (("GEMINI_API_KEY", "GOOGLE_API_KEY"), ""),
+        "url": (("GEMINI_API_URL",), "https://generativelanguage.googleapis.com/v1beta/openai/"),
+        "model": (("GEMINI_MODEL",), "gemini-3.8-flash"),
+        "effort": (("GEMINI_REASONING_EFFORT",), ""),
+    },
 }
-DEFAULT_PROVIDER = "claude"
 
-DEFAULT_HAIKU_MODEL = "claude-haiku-5-5"
-DEFAULT_COPILOT_URL = "https://api.githubcopilot.com"
-DEFAULT_COPILOT_MODEL = "gpt-5"
-
-# Room for a long answer plus the model's own reasoning; responses are streamed.
-CLAUDE_MAX_TOKENS = 64000
+PROVIDER_LABELS = {key: spec["label"] for key, spec in PROVIDERS.items()}
+DEFAULT_PROVIDER = "groq"
 
 # One question may chain a few diagnostics; this only stops a runaway loop.
 MAX_TOOL_ROUNDS = 6
 
-CLAUDE_TOOLS = [
-    {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
-    for t in TOOL_DECLARATIONS
-]
 OPENAI_TOOLS = [{"type": "function", "function": t} for t in TOOL_DECLARATIONS]
+
+# Idle connections are kept open this long. The SDK default is 5 seconds, so
+# without this every question would open a new TLS connection first, which
+# costs a second or more behind a corporate proxy.
+KEEPALIVE = httpx2.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=300.0)
 
 
 class ProviderError(Exception):
     """A provider failure whose message is meant to be shown in the UI."""
 
 
-def _env(name: str, default: str = "") -> str:
-    return os.getenv(name, "").strip() or default
+def setting(provider: str, name: str) -> str:
+    """Value of one provider setting ("token", "url", "model" or "effort")."""
+    names, default = PROVIDERS[provider][name]
+    for env_name in names:
+        value = (os.getenv(env_name) or "").strip()
+        if value:
+            return value
+    return default
+
+
+def _env_name(provider: str, name: str) -> str:
+    """The .env variable to mention in messages about a setting."""
+    return PROVIDERS[provider][name][0][0]
+
+
+def _key_hint(provider: str) -> str:
+    """Spot a key saved under a name the app does not read (names only, never values)."""
+    if setting(provider, "token"):
+        return ""
+    words = {"groq": ("GROQ",), "gemini": ("GEMINI", "GOOGLE", "GENAI")}[provider]
+    known = {name for names, _default in PROVIDERS[provider].values() if isinstance(names, tuple) for name in names}
+    lookalikes = sorted(
+        name for name, value in os.environ.items()
+        if value.strip() and name.upper() not in known and any(word in name.upper() for word in words)
+    )
+    if not lookalikes:
+        return ""
+    return f"Found {', '.join(lookalikes)} in the settings; rename it to {_env_name(provider, 'token')}."
 
 
 def provider_status() -> list[dict]:
     """Non-secret provider summary for /api/health."""
     return [
         {
-            "id": "claude",
-            "label": PROVIDER_LABELS["claude"],
-            "model": _env("HAIKU_MODEL", DEFAULT_HAIKU_MODEL),
-            "configured": bool(_env("ANTHROPIC_API_KEY") or _env("ANTHROPIC_AUTH_TOKEN")),
-        },
-        {
-            "id": "copilot",
-            "label": PROVIDER_LABELS["copilot"],
-            "model": _env("COPILOT_MODEL", DEFAULT_COPILOT_MODEL),
-            "configured": bool(_env("COPILOT_TOKEN")),
-        },
+            "id": provider,
+            "label": spec["label"],
+            "model": setting(provider, "model"),
+            "configured": bool(setting(provider, "token")),
+            "hint": _key_hint(provider),
+        }
+        for provider, spec in PROVIDERS.items()
     ]
 
 
@@ -123,109 +158,70 @@ async def _run_tool(name: str, args: Any, on_tool: OnTool) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Claude Haiku
+# Clients
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=1)
-def _claude_client() -> anthropic.AsyncAnthropic:
-    # A blank "NAME=" line in .env would otherwise reach the SDK as an empty
-    # key or URL instead of falling back to its default.
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
-        if name in os.environ and not os.environ[name].strip():
-            del os.environ[name]
-    return anthropic.AsyncAnthropic()
+# One client per provider is kept, so its connection stays open between
+# questions. It is rebuilt only if the URL or key changes.
+_clients: dict[str, tuple[tuple[str, str], openai.AsyncOpenAI]] = {}
 
 
-async def _claude_turn(system: str, history: list[dict], relay: _Relay, on_tool: OnTool) -> None:
-    client = _claude_client()
-    request: dict[str, Any] = {
-        "model": _env("HAIKU_MODEL", DEFAULT_HAIKU_MODEL),
-        "max_tokens": CLAUDE_MAX_TOKENS,
-        "system": system,
-        "tools": CLAUDE_TOOLS,
-    }
-    effort = _env("HAIKU_EFFORT", "low").lower()
-    if effort != "none":
-        request["output_config"] = {"effort": effort}
-
-    messages = list(history)
-    for _ in range(MAX_TOOL_ROUNDS):
-        async with client.messages.stream(messages=messages, **request) as stream:
-            async for text in stream.text_stream:
-                await relay.text(text)
-            message = await stream.get_final_message()
-
-        if message.stop_reason == "refusal":
-            raise ProviderError("Claude declined to answer this request.")
-
-        tool_uses = [block for block in message.content if block.type == "tool_use"]
-        if not tool_uses or message.stop_reason == "max_tokens":
-            # Finished, or the reply was cut off mid tool call: nothing to run.
-            return
-
-        results = []
-        for block in tool_uses:
-            results.append({
-                "type": "tool_result",
-                "tool_use_id": block.id,
-                "content": await _run_tool(block.name, block.input, on_tool),
-            })
-        # The assistant turn goes back unmodified, with every result in one user turn.
-        messages.append({"role": "assistant", "content": message.content})
-        messages.append({"role": "user", "content": results})
-        relay.tool_round_done()
-
-    raise ProviderError("Stopped: the model kept calling tools without answering.")
-
-
-# ---------------------------------------------------------------------------
-# GitHub Copilot (OpenAI-compatible chat completions)
-# ---------------------------------------------------------------------------
-
-@lru_cache(maxsize=1)
-def _copilot_client() -> openai.AsyncOpenAI:
-    token = _env("COPILOT_TOKEN")
+def _client(provider: str) -> openai.AsyncOpenAI:
+    token = setting(provider, "token")
     if not token:
         raise ProviderError(
-            "GitHub Copilot is not configured. Set COPILOT_TOKEN and "
-            "COPILOT_API_URL in .env, then restart."
+            f"{PROVIDER_LABELS[provider]} is not configured. Set "
+            f"{_env_name(provider, 'token')} in .env, then restart. {_key_hint(provider)}".strip()
         )
 
-    headers = None
-    raw_headers = _env("COPILOT_EXTRA_HEADERS")
-    if raw_headers:
-        try:
-            headers = json.loads(raw_headers)
-        except ValueError:
-            headers = None
-        if not isinstance(headers, dict) or not all(isinstance(v, str) for v in headers.values()):
-            raise ProviderError(
-                'COPILOT_EXTRA_HEADERS in .env must be a JSON object of strings, '
-                'for example {"Header-Name": "value"}.'
-            )
+    key = (setting(provider, "url"), token)
+    cached = _clients.get(provider)
+    if cached and cached[0] == key:
+        return cached[1]
 
-    return openai.AsyncOpenAI(
+    client = openai.AsyncOpenAI(
         api_key=token,
-        base_url=_env("COPILOT_API_URL", DEFAULT_COPILOT_URL),
-        default_headers=headers,
+        base_url=key[0],
+        http_client=openai.DefaultAsyncHttpxClient(limits=KEEPALIVE),
     )
+    _clients[provider] = (key, client)
+    return client
 
 
-async def _copilot_turn(system: str, history: list[dict], relay: _Relay, on_tool: OnTool) -> None:
-    client = _copilot_client()
-    model = _env("COPILOT_MODEL", DEFAULT_COPILOT_MODEL)
+async def warm(provider: str) -> None:
+    """Open the connection to a provider before the question arrives.
+
+    Called while the question is still being spoken. A cheap request is
+    enough: what matters is that the TLS connection is up and stays up.
+    """
+    try:
+        await _client(provider).models.list(timeout=5.0)
+    except Exception:  # noqa: BLE001 - best effort; the real request reports problems
+        pass
+
+
+# ---------------------------------------------------------------------------
+# One answer
+# ---------------------------------------------------------------------------
+
+async def _chat_turn(provider: str, system: str, history: list[dict], relay: _Relay, on_tool: OnTool) -> None:
+    client = _client(provider)
+
+    request: dict[str, Any] = {
+        "model": setting(provider, "model"),
+        "tools": OPENAI_TOOLS,
+        "stream": True,
+    }
+    effort = setting(provider, "effort").lower()
+    if effort:
+        request["reasoning_effort"] = effort
 
     messages: list[dict] = [{"role": "system", "content": system}, *history]
     for _ in range(MAX_TOOL_ROUNDS):
         text_parts: list[str] = []
-        calls: dict[int, dict[str, str]] = {}
+        calls: dict[int, dict[str, Any]] = {}
 
-        stream = await client.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=OPENAI_TOOLS,
-            stream=True,
-        )
+        stream = await client.chat.completions.create(messages=messages, **request)
         async with stream:
             async for chunk in stream:
                 if not chunk.choices:
@@ -238,7 +234,7 @@ async def _copilot_turn(system: str, history: list[dict], relay: _Relay, on_tool
                     await relay.text(delta.content)
                 # A tool call arrives in fragments keyed by index.
                 for fragment in delta.tool_calls or []:
-                    call = calls.setdefault(fragment.index, {"id": "", "name": "", "arguments": ""})
+                    call = calls.setdefault(fragment.index, {"id": "", "name": "", "arguments": "", "extra": None})
                     if fragment.id:
                         call["id"] = fragment.id
                     if fragment.function:
@@ -246,22 +242,31 @@ async def _copilot_turn(system: str, history: list[dict], relay: _Relay, on_tool
                             call["name"] = fragment.function.name
                         if fragment.function.arguments:
                             call["arguments"] += fragment.function.arguments
+                    # Gemini attaches a "thought signature" to a tool call and
+                    # rejects the follow-up request unless it is sent back.
+                    extra = (fragment.model_extra or {}).get("extra_content")
+                    if extra:
+                        call["extra"] = extra
 
         if not calls:
             return
 
         ordered = [calls[index] for index in sorted(calls)]
+        tool_calls = []
+        for call in ordered:
+            item: dict[str, Any] = {
+                "id": call["id"],
+                "type": "function",
+                "function": {"name": call["name"], "arguments": call["arguments"] or "{}"},
+            }
+            if call["extra"]:
+                item["extra_content"] = call["extra"]
+            tool_calls.append(item)
+
         messages.append({
             "role": "assistant",
             "content": "".join(text_parts) or None,
-            "tool_calls": [
-                {
-                    "id": call["id"],
-                    "type": "function",
-                    "function": {"name": call["name"], "arguments": call["arguments"] or "{}"},
-                }
-                for call in ordered
-            ],
+            "tool_calls": tool_calls,
         })
         for call in ordered:
             try:
@@ -278,25 +283,26 @@ async def _copilot_turn(system: str, history: list[dict], relay: _Relay, on_tool
     raise ProviderError("Stopped: the model kept calling tools without answering.")
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
-def _describe_api_error(sdk: Any, exc: Exception, label: str, token_var: str, url_var: str, model_var: str) -> str:
+def _describe_api_error(exc: Exception, provider: str) -> str:
     """Turn an SDK error into a message that says which .env setting to look at."""
-    if isinstance(exc, sdk.AuthenticationError):
-        return f"{label} rejected the credentials (HTTP 401). Check {token_var} in .env."
-    if isinstance(exc, sdk.PermissionDeniedError):
-        return f"{label} refused access (HTTP 403). The token in {token_var} lacks permission: {exc.message}"
-    if isinstance(exc, sdk.NotFoundError):
+    label = PROVIDER_LABELS[provider]
+    token_var = _env_name(provider, "token")
+    url_var = _env_name(provider, "url")
+    model_var = _env_name(provider, "model")
+
+    if isinstance(exc, openai.AuthenticationError):
+        return f"{label} rejected the API key (HTTP 401). Check {token_var} in .env."
+    if isinstance(exc, openai.PermissionDeniedError):
+        return f"{label} refused access (HTTP 403). The key in {token_var} lacks permission: {exc.message}"
+    if isinstance(exc, openai.NotFoundError):
         return f"{label} returned HTTP 404. Check {model_var} and {url_var} in .env: {exc.message}"
-    if isinstance(exc, sdk.RateLimitError):
+    if isinstance(exc, openai.RateLimitError):
         return f"{label} is rate limiting requests (HTTP 429). Wait a moment and ask again."
-    if isinstance(exc, sdk.APIStatusError):
+    if isinstance(exc, openai.APIStatusError):
         return f"{label} returned HTTP {exc.status_code}: {exc.message}"
-    if isinstance(exc, sdk.APITimeoutError):
+    if isinstance(exc, openai.APITimeoutError):
         return f"{label} timed out. Check {url_var} in .env and your network."
-    if isinstance(exc, sdk.APIConnectionError):
+    if isinstance(exc, openai.APIConnectionError):
         return (
             f"Could not reach {label}. Check {url_var} in .env and that your "
             f"network, proxy or firewall allows the connection. ({exc})"
@@ -311,29 +317,9 @@ async def run_turn(provider: str, system: str, history: list[dict], on_text: OnT
     messages. Diagnostics the model runs are reported through `on_tool`.
     Raises ProviderError with a user-facing message when the provider fails.
     """
-    relay = _Relay(on_text)
-    if provider == "copilot":
-        try:
-            await _copilot_turn(system, history, relay, on_tool)
-        except openai.OpenAIError as exc:
-            raise ProviderError(_describe_api_error(
-                openai, exc, PROVIDER_LABELS["copilot"],
-                "COPILOT_TOKEN", "COPILOT_API_URL", "COPILOT_MODEL",
-            )) from exc
-        return
-
+    if provider not in PROVIDERS:
+        provider = DEFAULT_PROVIDER
     try:
-        await _claude_turn(system, history, relay, on_tool)
-    except TypeError as exc:
-        # How the SDK reports that it found no key or token to send.
-        if "authentication method" not in str(exc):
-            raise
-        raise ProviderError(
-            "Claude Haiku is not configured. Set ANTHROPIC_API_KEY (and "
-            "ANTHROPIC_BASE_URL if you use a gateway) in .env, then restart."
-        ) from exc
-    except anthropic.AnthropicError as exc:
-        raise ProviderError(_describe_api_error(
-            anthropic, exc, PROVIDER_LABELS["claude"],
-            "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "HAIKU_MODEL",
-        )) from exc
+        await _chat_turn(provider, system, history, _Relay(on_text), on_tool)
+    except openai.OpenAIError as exc:
+        raise ProviderError(_describe_api_error(exc, provider)) from exc

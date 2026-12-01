@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 if (-not (Test-Path ".env")) {
-    Write-Error "Missing .env. Create it from the template in README.md (Configure the application) and add your Claude and/or Copilot token."
+    Write-Error "Missing .env. Create it from the template in README.md (Configure the application) and add your Groq and/or Gemini API key."
 }
 
 if (Get-Command uv -ErrorAction SilentlyContinue) {

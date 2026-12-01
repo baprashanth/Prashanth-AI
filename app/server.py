@@ -1,22 +1,30 @@
 """FastAPI backend for DevOps Shack VoiceOps Assistant.
 
-The browser turns speech into text and sends each question over the WebSocket.
-The answer is streamed back from the provider picked in the UI: Claude Haiku
-or GitHub Copilot. Credentials, URLs and model names come from .env.
+Spoken questions are turned into text by the speech-to-text service set in
+.env (POST /api/transcribe) or, without one, by the browser itself. Each
+question then arrives over the WebSocket and the answer is streamed back from the provider picked in the UI: Groq or
+Gemini. Credentials, URLs and model names come from .env.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
+import ipaddress
 import logging
 import os
+import sys
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import llm
+from app import llm, stt
+from app import protected_browser
 from app.persona import DEVOPS_SHACK_INSTRUCTION, MEETING_LISTEN_INSTRUCTION, SILENT_MARKER
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +39,21 @@ try:
 except ValueError:
     HISTORY_TURNS = 6
 
-app = FastAPI(title="DevOps Shack VoiceOps Assistant", version="2.0.0")
+# How much of each past answer is kept as context. Answers are long, and
+# sending them back whole with every question would use up a provider's
+# tokens-per-minute allowance within a few questions.
+try:
+    HISTORY_ANSWER_CHARS = max(0, int(os.getenv("HISTORY_ANSWER_CHARS") or 600))
+except ValueError:
+    HISTORY_ANSWER_CHARS = 600
+
+@asynccontextmanager
+async def lifespan(_app):
+    yield
+    await asyncio.to_thread(protected_browser.close_all)
+
+
+app = FastAPI(title="DevOps Shack VoiceOps Assistant", version="2.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -46,7 +68,123 @@ def health():
         "status": "ok",
         "application": "DevOps Shack VoiceOps Assistant",
         "providers": llm.provider_status(),
+        "speech": stt.status(),
     }
+
+
+@app.post("/api/protected-browser")
+async def open_protected_browser(request: Request):
+    origin = request.headers.get("origin", "")
+    try:
+        parsed = urlsplit(origin)
+        local_client = request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
+    except ValueError:
+        return JSONResponse({"error": "Open this feature from localhost on the server computer."}, status_code=403)
+    if (
+        not local_client
+        or origin != str(request.base_url).rstrip("/")
+        or parsed.scheme != "http"
+        or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+    ):
+        return JSONResponse({"error": "Open this feature from localhost on the server computer."}, status_code=403)
+    if sys.platform != "win32":
+        return JSONResponse({"error": "Protected Chrome mode requires Windows."}, status_code=400)
+    try:
+        await asyncio.to_thread(protected_browser.launch, f"{origin}/?protected=1")
+    except (OSError, protected_browser.ProtectedBrowserError) as exc:
+        log.error("Protected Chrome startup failed: %s", exc)
+        return JSONResponse({"error": str(exc)}, status_code=500)
+    return {"ok": True}
+
+
+@app.get("/api/protected-bootstrap/{token}")
+def protected_bootstrap(token: str):
+    pending = protected_browser.bootstrap(token)
+    if pending is None:
+        return PlainTextResponse("Protected window request not found.", status_code=404)
+    title, target, _ready = pending
+    return HTMLResponse(
+        protected_browser.waiting_page(title, target, token),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/protected-bootstrap/{token}/ready")
+def protected_bootstrap_ready(token: str):
+    pending = protected_browser.bootstrap(token)
+    if pending is None:
+        return PlainTextResponse("Protected window request not found.", status_code=404)
+    return PlainTextResponse(
+        "ready" if pending[2].is_set() else "waiting",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+# When each connection was last warmed, so a burst of speech does not turn
+# into a burst of requests.
+_last_warm: dict[str, float] = {}
+WARM_EVERY_SECONDS = 20.0
+
+
+_background: set[asyncio.Task] = set()
+
+
+def _in_background(work) -> None:
+    # The set keeps the task alive until it is done.
+    task = asyncio.create_task(work)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+def _due(target: str) -> bool:
+    now = time.monotonic()
+    if now - _last_warm.get(target, -WARM_EVERY_SECONDS) < WARM_EVERY_SECONDS:
+        return False
+    _last_warm[target] = now
+    return True
+
+
+@app.post("/api/warm")
+async def warm(request: Request):
+    """Open the connections to the AI services while a question is being spoken."""
+    try:
+        provider = (await request.json()).get("provider")
+    except Exception:
+        provider = None
+    if provider not in llm.PROVIDER_LABELS:
+        provider = llm.DEFAULT_PROVIDER
+
+    if _due("speech"):
+        _in_background(stt.warm())
+    if _due(provider):
+        _in_background(llm.warm(provider))
+    return {"ok": True}
+
+
+@app.post("/api/transcribe")
+async def transcribe(request: Request):
+    """Turn one spoken question (a WAV clip in the request body) into text."""
+    audio = await request.body()
+    if not audio:
+        return JSONResponse({"error": "No audio was received."}, status_code=400)
+    if len(audio) > stt.MAX_CLIP_BYTES:
+        return JSONResponse({"error": "The recording is too long."}, status_code=413)
+
+    started = time.perf_counter()
+    try:
+        text = await stt.transcribe(audio)
+    except stt.SpeechError as exc:
+        log.warning("Speech-to-text failed: %s", exc)
+        return JSONResponse({"error": str(exc), "permanent": exc.permanent}, status_code=502)
+    except Exception as exc:
+        log.exception("Speech-to-text failed")
+        return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=502)
+
+    log.info(
+        "Speech-to-text: %d KB in %.2fs, %d characters",
+        len(audio) // 1024, time.perf_counter() - started, len(text),
+    )
+    return {"text": text}
 
 
 class AnswerStream:
@@ -150,6 +288,8 @@ async def voice_socket(websocket: WebSocket):
             return
 
         reply = SILENT_MARKER if stream.silent else (stream.text or "(no answer)")
+        if len(reply) > HISTORY_ANSWER_CHARS:
+            reply = reply[:HISTORY_ANSWER_CHARS].rstrip() + " ... (rest of the answer left out)"
         history.extend([user_message, {"role": "assistant", "content": reply}])
         del history[: max(0, len(history) - 2 * HISTORY_TURNS)]
         await send({"type": "turn_complete", "provider": provider, "silent": stream.silent})

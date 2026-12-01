@@ -2,7 +2,7 @@
 
 A DevOps Shack–branded real-time AI voice assistant for DevOps learning, troubleshooting guidance, and safe local diagnostics.
 
-The browser turns speech into text and sends each question over WebSocket to a FastAPI backend. The backend streams the answer back from the AI model you pick in the UI — **Claude Haiku** or **GitHub Copilot** — and exposes a small set of read-only DevOps tools. Tokens, URLs and model names live in `.env`.
+Spoken questions are recorded by the browser and turned into text by a speech-to-text model (for example Groq Whisper), then sent over WebSocket to a FastAPI backend. The backend streams the answer back from the AI model you pick in the UI — **Groq** (the default) or **Gemini** — and exposes a small set of read-only DevOps tools. API keys, URLs and model names live in `.env`.
 
 Two capture modes are available from the **Audio source** selector:
 
@@ -23,6 +23,26 @@ The regular browser page is **not protected**. Windows capture protection is
 not guaranteed against every capture method: test with your meeting app and a
 second participant or device before showing sensitive content. Other windows,
 taskbar buttons or previews, notifications, popups, and sounds are not protected.
+
+### Protected Chrome window
+
+On Windows, start the server and open `http://localhost:8000` in Chrome. Click
+**Open protected Chrome** to launch a separate Chrome window using Invisiwind.
+The original browser window remains unprotected. The new window uses a temporary,
+separate Chrome profile, so meeting-tab capture across profiles may not work;
+test both audio and screen sharing with your meeting app. It closes when the
+server stops or its protection is lost. A `?protected=1` URL alone does not
+enable protection.
+
+This mode requires Google Chrome and
+[Invisiwind v2.1.0](https://github.com/radiantly/Invisiwind/releases/tag/v2.1.0).
+Extract the official portable release into
+`%LOCALAPPDATA%\VoiceOps\Invisiwind\v2.1.0`, or set `INVISIWIND_EXE` to the
+full path of its executable before starting the server. Invisiwind uses
+cross-process code execution, which may be blocked by antivirus or organizational
+security policy; do not bypass those protections.
+
+### Protected desktop window
 
 The desktop mode requires Windows 10 version 2004 or later and the Microsoft
 Edge WebView2 Runtime. First start the server with `.\run-local.ps1`. Then, in
@@ -57,12 +77,14 @@ devops-shack-voiceops-assistant/
 │   ├── __init__.py
 │   ├── server.py
 │   ├── llm.py
+│   ├── stt.py
 │   ├── persona.py
 │   └── tools.py
 │
 ├── frontend/
 │   ├── index.html
-│   └── main.js
+│   ├── main.js
+│   └── pcm-processor.js
 │
 ├── assets/
 │   └── README.md
@@ -93,7 +115,8 @@ devops-shack-voiceops-assistant/
 
 ## What the demo can do
 
-- Voice or typed conversation answered by Claude Haiku or GitHub Copilot, switchable in the UI at any time
+- Voice or typed conversation answered by Groq or Gemini, switchable in the UI at any time
+- Detailed interview-style answers: explanation, root cause, solution, and code explained line by line
 - DevOps Shack–branded frontend
 - Explain Linux, Docker, Kubernetes, Jenkins, CI/CD, networking, and troubleshooting concepts
 - Check CPU usage
@@ -109,9 +132,10 @@ The project intentionally exposes only read-only diagnostics. It does not provid
 ## Meeting-tab mode
 
 In this mode the page never requests the microphone. It calls
-`navigator.mediaDevices.getDisplayMedia()` and transcribes the audio of the tab you
-select with the browser's speech recognition, so the assistant hears the far end
-of the call and nothing you say. Only the transcript text is sent to the backend.
+`navigator.mediaDevices.getDisplayMedia()` and listens only to the audio of the tab
+you select, so the assistant hears the far end of the call and nothing you say.
+Each spoken question is recorded and sent to the backend for speech-to-text (see
+[Speech-to-text](#speech-to-text)).
 
 To start a session:
 
@@ -125,10 +149,9 @@ To start a session:
 4. Questions asked by the remote participants appear as transcript bubbles, and
    the assistant's answers are written underneath them as text.
 
-The **Wait after speaker stops** slider (1–10 seconds, default 3) sets how long
-the speaker must be silent before the question is sent for an answer. Raise it
-if answers start while the speaker is only pausing mid-question; lower it for
-faster answers.
+A question is sent as soon as the speaker stops: after about 0.7 seconds of
+silence on the microphone and about 1.5 seconds on a meeting tab, where people
+pause mid-question. The timings are `SEND_AFTER_MS` in `frontend/main.js`.
 
 Notes and limits:
 
@@ -138,12 +161,30 @@ Notes and limits:
   into the call.
 - Ending the share from Chrome's sharing bar stops the session.
 - Firefox and Safari do not support tab audio capture; use a current Chrome or Edge.
-- Speech-to-text is done by the browser's own speech service. If that service is
-  blocked on your network the app says so, and you can type questions instead.
+- If speech-to-text fails the app says so, and you can type questions instead.
 - Tab audio is captured after the meeting app's own mixing, so all remote
   speakers arrive on one stream and are not separated per person.
 - Recording or processing other participants' audio is subject to the consent
   rules of your jurisdiction and employer. Tell the other participants.
+
+## Speech-to-text
+
+The page records each spoken question (microphone or shared tab), detects when
+the speaker stops, and posts the clip to the backend, which sends it to the
+speech-to-text model set by `STT_MODEL`. By default this reuses the
+Groq URL and key (`GROQ_API_URL`, `GROQ_API_KEY`), so a Groq key covers both the
+answers and the speech-to-text (`whisper-large-v3-turbo`). The question
+typically appears 1.5 to 2 seconds after the speaker stops.
+
+- The model is given a list of DevOps terms (`VOCABULARY` in `app/stt.py`), and
+  remaining mishearings ("cube control", "engine x", "terror form") are corrected
+  in the browser (`TECH_TERMS` in `frontend/main.js`).
+- The recorded audio of each question is sent to the speech-to-text provider.
+  Nothing is stored by this app.
+- Set `STT_MODEL=none` to use the browser's own speech recognition instead. The
+  app also falls back to it when the speech-to-text service rejects the settings.
+  Browser recognition needs a current Chrome or Edge and can be slow or blocked
+  on corporate networks.
 
 ## Architecture
 
@@ -151,7 +192,7 @@ Notes and limits:
 Shared meeting tab audio  or  browser microphone
       |
       |
-      | browser speech recognition (speech -> text)
+      | recorded question -> speech-to-text model (speech -> text)
       v
 Browser UI  <---- typed questions
       |
@@ -162,7 +203,7 @@ FastAPI / Uvicorn
       +---------------------> Read-only DevOps tools
       |
       v
-Claude Haiku (Anthropic SDK)  or  GitHub Copilot (OpenAI-compatible API)
+Groq  or  Gemini (OpenAI-compatible chat API)
       |
       | streamed text answer
       v
@@ -177,7 +218,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the detailed flow.
 
 - Python 3.11 or newer
 - Internet connection
-- An Anthropic API key (Claude Haiku) and/or a GitHub Copilot token and URL
+- A Groq API key and/or a Google Gemini API key (a Groq key is also used for speech-to-text)
 - Current Chrome or Edge (speech recognition and tab audio capture)
 - `uv` recommended
 
@@ -186,55 +227,64 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the detailed flow.
 - Docker Engine or Docker Desktop
 - Docker Compose v2 (`docker compose`)
 - Internet connection
-- An Anthropic API key (Claude Haiku) and/or a GitHub Copilot token and URL
+- A Groq API key and/or a Google Gemini API key (a Groq key is also used for speech-to-text)
 
 No Node.js, database, Kubernetes cluster, or cloud account is required for the local demo.
 
 ## Configure the application
 
 Create a file named `.env` in the project root with the settings below. Fill in
-the token and URL for each model you want to pick in the UI; a model you leave
+the API key for each model you want to pick in the UI; a model you leave
 empty simply reports that it is not configured when selected.
 
 ```env
-# --- Claude Haiku (UI option "Claude Haiku") ---
-# Token: an Anthropic API key. For a company gateway that issues a bearer
-# token instead, leave ANTHROPIC_API_KEY empty and set ANTHROPIC_AUTH_TOKEN.
-ANTHROPIC_API_KEY=
-ANTHROPIC_AUTH_TOKEN=
-# URL: leave empty for https://api.anthropic.com, or set your gateway URL.
-ANTHROPIC_BASE_URL=
-HAIKU_MODEL=claude-haiku-5-5
-# low | medium | high. low answers fastest. "none" omits the setting.
-HAIKU_EFFORT=low
+# --- Groq (UI option "Groq", the default) ---
+# Key from https://console.groq.com -> API Keys.
+GROQ_API_KEY=
+GROQ_API_URL=https://api.groq.com/openai/v1
+GROQ_MODEL=openai/gpt-oss-120b
+# Optional: low | medium | high. Lower answers faster.
+# GROQ_REASONING_EFFORT=low
 
-# --- GitHub Copilot (UI option "GitHub Copilot") ---
-# Any OpenAI-compatible endpoint: the app calls <COPILOT_API_URL>/chat/completions
-COPILOT_API_URL=https://api.githubcopilot.com
-# Token: sent as "Authorization: Bearer <token>".
-COPILOT_TOKEN=
-# A model name your endpoint serves.
-COPILOT_MODEL=gpt-5
-# Optional extra request headers, as a JSON object, if your endpoint needs any.
-# COPILOT_EXTRA_HEADERS={"Header-Name": "value"}
+# --- Gemini (UI option "Gemini") ---
+# Key from https://aistudio.google.com -> Get API key.
+GEMINI_API_KEY=
+GEMINI_API_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+GEMINI_MODEL=gemini-3.8-flash
+# Optional: low | medium | high. Lower answers faster.
+# GEMINI_REASONING_EFFORT=low
+
+# --- Speech-to-text (spoken questions) ---
+# Transcription model at an OpenAI-compatible endpoint. "none" uses the
+# browser's own speech recognition instead.
+STT_MODEL=whisper-large-v3-turbo
+# Leave these empty to reuse the Groq URL and key above.
+STT_API_URL=
+STT_TOKEN=
+STT_LANGUAGE=en
 
 # --- Application ---
-# Past question/answer pairs sent along with each new question.
+# Past question/answer pairs sent along with each new question, and how many
+# characters of each past answer are kept (answers are long; this keeps
+# requests inside the provider's tokens-per-minute limit).
 HISTORY_TURNS=6
+HISTORY_ANSWER_CHARS=600
 LOG_LEVEL=INFO
 DOCKER_SOCKET=/var/run/docker.sock
 ```
 
 Never commit `.env`. Restart the server after changing it.
 
-Notes on the GitHub Copilot option:
+Notes:
 
-- It speaks the OpenAI chat-completions format, so `COPILOT_API_URL` can be any
-  endpoint of that kind your token is valid for.
-- GitHub does not publish a plain token-and-URL chat API for Copilot. Whether
-  `https://api.githubcopilot.com` accepts your token, and which headers it wants,
-  depends on how the token was issued — use `COPILOT_EXTRA_HEADERS` for the latter.
-- `GET /api/health` shows which models are configured, without revealing tokens.
+- Both models are called through their OpenAI-compatible chat API, so the URL
+  and model name of either can be changed in `.env` without touching code.
+- An existing `.env` that still uses `COPILOT_TOKEN`, `COPILOT_API_URL` and
+  `COPILOT_MODEL` keeps working: they are read as the Groq settings when the
+  `GROQ_*` names are not set.
+- Model names change over time. If a model is retired, the app reports HTTP 404
+  and names the setting to update.
+- `GET /api/health` shows which models are configured, without revealing keys.
 
 # Option A — Run locally with `uv`
 
