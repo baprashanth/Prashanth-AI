@@ -2,16 +2,16 @@
 
 ## DevOps Shack VoiceOps Assistant
 
-The application is intentionally small so the real-time voice flow is easy to understand and demo.
+The application is intentionally small so the voice flow is easy to understand and demo.
 
 ```text
-User
+User  /  shared meeting tab
   |
-  | microphone audio
+  | audio -> browser speech recognition -> text   (or a typed question)
   v
 Browser UI
   |
-  | WebSocket (16 kHz PCM upstream / streamed audio downstream)
+  | WebSocket (question text + chosen model upstream / streamed answer text downstream)
   v
 FastAPI + Uvicorn
   |
@@ -26,26 +26,29 @@ FastAPI + Uvicorn
   |                             - Docker container listing
   |
   v
-Google GenAI SDK
+app/llm.py -- model picked in the UI
   |
-  | Internet
-  v
-Gemini Live API
+  +--> Claude Haiku     (Anthropic SDK)
   |
-  v
-Streaming voice response
+  +--> GitHub Copilot   (OpenAI-compatible chat completions)
   |
   v
-Browser speaker output
+Streaming text answer
+  |
+  v
+On-screen transcript, optionally read aloud by the browser
 ```
 
 ## Main components
 
 ### `frontend/`
-Runs in the browser. It captures the microphone, converts audio to the PCM format used by the backend, opens a WebSocket, receives the assistant audio stream, shows transcripts, and renders tool activity.
+Runs in the browser. It turns microphone or shared-tab audio into text with the browser's speech recognition, sends each question (with the selected model) over a WebSocket, shows the streamed answer and tool activity, and can read answers aloud in microphone mode. Questions can also be typed.
 
 ### `app/server.py`
-The FastAPI application. It serves the frontend, exposes `/api/health`, accepts the `/ws` WebSocket, opens one Gemini Live session per browser session, forwards microphone frames, returns streamed voice frames, and dispatches function/tool calls.
+The FastAPI application. It serves the frontend, exposes `/api/health`, accepts the `/ws` WebSocket, keeps the recent conversation for each browser session, answers questions one at a time, and relays the streamed answer and tool activity.
+
+### `app/llm.py`
+The two model providers. It reads tokens, URLs and model names from the environment, streams the answer from Claude Haiku or GitHub Copilot, and runs the read-only tools the model asks for.
 
 ### `app/persona.py`
 Contains the DevOps Shack system instruction. It defines the assistant as a read-only DevOps learning and troubleshooting assistant and prevents it from pretending that external systems are connected when they are not.

@@ -1,21 +1,23 @@
-"""FastAPI + Gemini Live backend for DevOps Shack VoiceOps Assistant."""
+"""FastAPI backend for DevOps Shack VoiceOps Assistant.
+
+The browser turns speech into text and sends each question over the WebSocket.
+The answer is streamed back from the provider picked in the UI: Claude Haiku
+or GitHub Copilot. Credentials, URLs and model names come from .env.
+"""
 
 import asyncio
 import json
 import logging
 import os
-import ssl
 from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from google import genai
-from google.genai import types
 
-from app.persona import DEVOPS_SHACK_INSTRUCTION, MEETING_LISTEN_INSTRUCTION
-from app.tools import TOOL_DECLARATIONS, dispatch_tool
+from app import llm
+from app.persona import DEVOPS_SHACK_INSTRUCTION, MEETING_LISTEN_INSTRUCTION, SILENT_MARKER
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -23,39 +25,13 @@ load_dotenv(ROOT / ".env")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("devops-shack-voiceops")
 
-MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live")
-VOICE = os.getenv("LIVE_VOICE", "Aoede")
+# Past question/answer pairs sent with each new question.
+try:
+    HISTORY_TURNS = max(0, int(os.getenv("HISTORY_TURNS") or 6))
+except ValueError:
+    HISTORY_TURNS = 6
 
-client = genai.Client()
-
-LIVE_CONFIG = {
-    "response_modalities": ["AUDIO"],
-    "system_instruction": DEVOPS_SHACK_INSTRUCTION,
-    "input_audio_transcription": {},
-    "output_audio_transcription": {},
-    "speech_config": {
-        "voice_config": {
-            "prebuilt_voice_config": {"voice_name": VOICE}
-        }
-    },
-    "tools": [{"function_declarations": TOOL_DECLARATIONS}],
-}
-
-# Meeting-listen mode: the browser streams the shared meeting tab instead of the
-# microphone, and the assistant replies in text only so nothing is ever played
-# back into the call.
-MEETING_CONFIG = {
-    "response_modalities": ["TEXT"],
-    "system_instruction": MEETING_LISTEN_INSTRUCTION,
-    "input_audio_transcription": {},
-    "tools": [{"function_declarations": TOOL_DECLARATIONS}],
-}
-
-
-def session_config(mode: str) -> dict:
-    return MEETING_CONFIG if mode == "meeting" else LIVE_CONFIG
-
-app = FastAPI(title="DevOps Shack VoiceOps Assistant", version="1.0.0")
+app = FastAPI(title="DevOps Shack VoiceOps Assistant", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -69,142 +45,160 @@ def health():
     return {
         "status": "ok",
         "application": "DevOps Shack VoiceOps Assistant",
-        "model": MODEL,
-        "voice": VOICE,
+        "providers": llm.provider_status(),
     }
+
+
+class AnswerStream:
+    """Relays answer text to the browser.
+
+    In meeting mode the model answers small talk with SILENT_MARKER. The first
+    characters are held back until it is clear whether that is what is coming,
+    so the marker never shows up on screen.
+    """
+
+    def __init__(self, emit, watch_marker: bool):
+        self._emit = emit
+        self._held = ""
+        self._open = not watch_marker
+        self._parts: list[str] = []
+        self.silent = False
+
+    @property
+    def text(self) -> str:
+        return "".join(self._parts).strip()
+
+    async def feed(self, delta: str) -> None:
+        if self.silent:
+            return
+        if self._open:
+            self._parts.append(delta)
+            await self._emit(delta)
+            return
+        self._held += delta
+        probe = self._held.strip()
+        if probe.startswith(SILENT_MARKER):
+            self.silent = True
+            self._held = ""
+        elif not SILENT_MARKER.startswith(probe):
+            await self._release()
+
+    async def finish(self) -> None:
+        if not self._open and not self.silent:
+            if self._held.strip():
+                await self._release()
+            else:
+                self.silent = True
+
+    async def _release(self) -> None:
+        self._open = True
+        text, self._held = self._held, ""
+        self._parts.append(text)
+        await self._emit(text)
 
 
 @app.websocket("/ws")
 async def voice_socket(websocket: WebSocket):
     await websocket.accept()
-    mode = websocket.query_params.get("mode", "mic")
-    mode = "meeting" if mode == "meeting" else "mic"
-    log.info(
-        "Browser connected; opening Gemini Live session (mode=%s, model=%s, voice=%s)",
-        mode, MODEL, VOICE,
-    )
+    log.info("Browser connected")
 
+    history: list[dict] = []
+    questions: asyncio.Queue[dict] = asyncio.Queue()
+
+    async def send(payload: dict) -> None:
+        await websocket.send_text(json.dumps(payload))
+
+    async def answer(question: dict) -> None:
+        mode = "meeting" if question.get("mode") == "meeting" else "mic"
+        provider = question.get("provider")
+        if provider not in llm.PROVIDER_LABELS:
+            provider = llm.DEFAULT_PROVIDER
+        system = MEETING_LISTEN_INSTRUCTION if mode == "meeting" else DEVOPS_SHACK_INSTRUCTION
+        user_message = {"role": "user", "content": question["text"]}
+
+        async def emit(text: str) -> None:
+            await send({
+                "type": "transcript",
+                "role": "assistant",
+                "provider": provider,
+                "text": text,
+            })
+
+        async def on_tool(event: dict) -> None:
+            await send({"type": "tool_result", **event})
+
+        stream = AnswerStream(emit, watch_marker=(mode == "meeting"))
+        log.info("Question (mode=%s, provider=%s)", mode, provider)
+
+        failure = None
+        try:
+            await llm.run_turn(provider, system, [*history, user_message], stream.feed, on_tool)
+            await stream.finish()
+        except llm.ProviderError as exc:
+            log.warning("Provider error (%s): %s", provider, exc)
+            failure = str(exc)
+        except WebSocketDisconnect:
+            raise
+        except Exception as exc:
+            log.exception("Answer failed (%s)", provider)
+            failure = f"{type(exc).__name__}: {exc}"
+
+        if failure:
+            # The failed question is left out of the history so it can be retried.
+            await send({"type": "error", "message": failure})
+            await send({"type": "turn_complete", "provider": provider, "silent": False})
+            return
+
+        reply = SILENT_MARKER if stream.silent else (stream.text or "(no answer)")
+        history.extend([user_message, {"role": "assistant", "content": reply}])
+        del history[: max(0, len(history) - 2 * HISTORY_TURNS)]
+        await send({"type": "turn_complete", "provider": provider, "silent": stream.silent})
+
+    async def worker() -> None:
+        # Questions are answered one at a time, in the order they were asked.
+        while True:
+            await answer(await questions.get())
+
+    async def reader() -> None:
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                return
+            raw = message.get("text")
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(data, dict) or data.get("type") != "user_text":
+                continue
+            text = str(data.get("text") or "").strip()
+            if text:
+                questions.put_nowait({**data, "text": text})
+
+    tasks = {
+        asyncio.create_task(reader(), name="browser-reader"),
+        asyncio.create_task(worker(), name="answer-worker"),
+    }
     try:
-        async with client.aio.live.connect(model=MODEL, config=session_config(mode)) as session:
-            async def upstream():
-                while True:
-                    message = await websocket.receive()
-                    if message.get("type") == "websocket.disconnect":
-                        return
-                    raw = message.get("bytes")
-                    if raw:
-                        await session.send_realtime_input(
-                            audio=types.Blob(
-                                data=raw,
-                                mime_type="audio/pcm;rate=16000",
-                            )
-                        )
-
-            async def handle(response):
-                server_content = getattr(response, "server_content", None)
-                tool_call = getattr(response, "tool_call", None)
-
-                if server_content is not None:
-                    input_tx = getattr(server_content, "input_transcription", None)
-                    output_tx = getattr(server_content, "output_transcription", None)
-                    model_turn = getattr(server_content, "model_turn", None)
-
-                    if input_tx and getattr(input_tx, "text", None):
-                        await websocket.send_text(json.dumps({
-                            "type": "transcript",
-                            "role": "user",
-                            "text": input_tx.text,
-                        }))
-
-                    if output_tx and getattr(output_tx, "text", None):
-                        await websocket.send_text(json.dumps({
-                            "type": "transcript",
-                            "role": "assistant",
-                            "text": output_tx.text,
-                        }))
-
-                    if model_turn and getattr(model_turn, "parts", None):
-                        for part in model_turn.parts:
-                            inline_data = getattr(part, "inline_data", None)
-                            if inline_data and getattr(inline_data, "data", None):
-                                await websocket.send_bytes(inline_data.data)
-
-                            # Meeting mode answers arrive as text parts, not audio.
-                            text = getattr(part, "text", None)
-                            if text:
-                                await websocket.send_text(json.dumps({
-                                    "type": "transcript",
-                                    "role": "assistant",
-                                    "text": text,
-                                }))
-
-                    if getattr(server_content, "interrupted", None):
-                        await websocket.send_text(json.dumps({"type": "interrupted"}))
-
-                    if getattr(server_content, "turn_complete", None):
-                        await websocket.send_text(json.dumps({"type": "turn_complete"}))
-
-                if tool_call:
-                    responses = []
-                    for call in tool_call.function_calls:
-                        args = dict(getattr(call, "args", None) or {})
-                        event, result = dispatch_tool(call.name, args)
-                        await websocket.send_text(json.dumps({"type": "tool_result", **event}))
-                        responses.append(types.FunctionResponse(
-                            id=call.id,
-                            name=call.name,
-                            response=result,
-                        ))
-                    await session.send_tool_response(function_responses=responses)
-
-            async def downstream():
-                # receive() completes per response turn; re-enter it for the next turn.
-                empty_receives = 0
-                while True:
-                    received = 0
-                    async for response in session.receive():
-                        received += 1
-                        await handle(response)
-                    if received:
-                        empty_receives = 0
-                    else:
-                        empty_receives += 1
-                        if empty_receives >= 2:
-                            return
-
-            up = asyncio.create_task(upstream(), name="browser-to-gemini")
-            down = asyncio.create_task(downstream(), name="gemini-to-browser")
-            done, pending = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
-
-            for task in done:
-                if not task.cancelled() and task.exception():
-                    raise task.exception()
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            if not task.cancelled() and task.exception():
+                raise task.exception()
+        log.info("Browser disconnected")
     except WebSocketDisconnect:
         log.info("Browser disconnected")
     except Exception as exc:
-        log.exception("Voice session failed")
-        user_message = f"{type(exc).__name__}: {exc}"
-
-        if isinstance(exc, ssl.SSLError) and "HANDSHAKE_FAILURE" in str(exc):
-            user_message = (
-                "Could not connect to Gemini Live due to TLS handshake failure. "
-                "This is usually a network policy, proxy, or firewall issue for "
-                "generativelanguage.googleapis.com. Try a different network (for "
-                "example mobile hotspot) or ask IT to allow outbound TLS/WebSocket "
-                "access to Google Generative Language endpoints."
-            )
-
+        log.exception("Session failed")
         try:
-            await websocket.send_text(json.dumps({
-                "type": "error",
-                "message": user_message,
-            }))
+            await send({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
         except Exception:
             pass
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 FRONTEND = ROOT / "frontend"

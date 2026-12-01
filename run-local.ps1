@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 if (-not (Test-Path ".env")) {
-    Write-Error "Missing .env. Copy .env.example to .env and add GOOGLE_API_KEY."
+    Write-Error "Missing .env. Create it from the template in README.md (Configure the application) and add your Claude and/or Copilot token."
 }
 
 if (Get-Command uv -ErrorAction SilentlyContinue) {

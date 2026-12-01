@@ -5,18 +5,20 @@
 - Docker Engine or Docker Desktop
 - Docker Compose v2
 - Internet connection
-- Gemini API key
+- An Anthropic API key (Claude Haiku) and/or a GitHub Copilot token and URL
 
 ## 1. Configure `.env`
 
-```bash
-cp .env.example .env
-```
-
-Set:
+Create `.env` in the project root using the template in the README section
+"Configure the application", then set at least one model:
 
 ```env
-GOOGLE_API_KEY=your_actual_key
+# Claude Haiku
+ANTHROPIC_API_KEY=your_actual_key
+
+# GitHub Copilot
+COPILOT_API_URL=https://api.githubcopilot.com
+COPILOT_TOKEN=your_actual_token
 ```
 
 ## 2. Build and run

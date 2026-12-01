@@ -7,35 +7,78 @@ const activityEl = $("activity");
 const connBadge = $("connBadge");
 const talkBtn = $("talk");
 const sourceSelect = $("sourceMode");
+const providerSelect = $("provider");
+const speakToggle = $("speakToggle");
+const askForm = $("askForm");
+const askInput = $("askInput");
 
-const BARGE_RMS = 0.02;
+if (new URLSearchParams(location.search).get("desktop") === "1") {
+  $("desktopWarning").hidden = false;
+}
+
+const SpeechRecognitionClass =
+  window.SpeechRecognition || window.webkitSpeechRecognition;
+
+const PROVIDER_LABELS = {
+  claude: "Claude Haiku",
+  copilot: "GitHub Copilot",
+};
+
+/*
+  A heard question is sent once the speaker has been silent this long.
+  People pause for a second or two in the middle of a question, so a short
+  wait answers half a question. The slider in the UI sets it (1-10 seconds).
+*/
+const DEFAULT_PAUSE_SECONDS = 3;
+
+let speechPauseMs = DEFAULT_PAUSE_SECONDS * 1000;
+
+// Speech-service errors in a row before listening gives up.
+const MAX_SPEECH_FAILURES = 3;
+
+// First Chromium version able to transcribe a MediaStreamTrack (a shared tab).
+const MIN_CHROMIUM_FOR_TAB_SPEECH = 133;
 
 /*
   Capture mode:
 
-  "meeting" — capture the audio of a shared Chrome tab (Google Meet / Teams).
+  "meeting" — transcribe the audio of a shared Chrome tab (Google Meet / Teams).
               Only the remote participants are in that stream, so the local
-              user's own voice is never captured or sent anywhere. Answers are
-              displayed as text and nothing is played into the call.
+              user's own voice is never captured. Answers are displayed as
+              text and nothing is played into the call.
 
-  "mic"     — the original microphone voice assistant.
+  "mic"     — transcribe the microphone; answers can also be read aloud.
+
+  In both modes the browser turns speech into text. Only text is sent to the
+  backend, which answers with the AI model picked in the UI.
 */
 let captureMode = "meeting";
 
-let ws;
-let audioCtx;
-let workletNode;
-let micStream;
-let captureStream;
+let ws = null;
+let socketReady = null;
 
-let nextStart = 0;
-let activeSources = [];
-let speaking = false;
+let captureStream = null;
+let recognition = null;
+
 let started = false;
+let speakEnabled = false;
 
-// Keep track of the currently streaming transcript bubble
-let activeTranscriptBubble = null;
-let activeTranscriptRole = null;
+// Speech heard so far that has not been sent as a question yet.
+let heardText = "";
+let heardTimer = null;
+let interimPending = false;
+let speechFailures = 0;
+let speechBlocked = false;
+
+// Bubble receiving the answer that is streaming right now.
+let agentBubble = null;
+let pendingTurns = 0;
+
+// Read-aloud queue.
+let ttsBuffer = "";
+let ttsPending = 0;
+let ttsGeneration = 0;
+const ttsUtterances = new Set();
 
 
 /* -------------------------------------------------------
@@ -75,153 +118,56 @@ function timestamp() {
   });
 }
 
+function escapeHtml(text) {
+  return String(text)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function startLabel() {
+  return captureMode === "meeting"
+    ? "🖥 Share meeting tab"
+    : "🎙 Start Live Session";
+}
+
+function showIdle() {
+  if (!started) {
+    setOrb("idle");
+    setStatus("Ready. Type another question or start a session.");
+    return;
+  }
+
+  if (speechBlocked) {
+    setOrb("idle");
+    setStatus("Not listening. Type your question below.");
+    return;
+  }
+
+  setOrb("listening");
+
+  if (captureMode === "meeting") {
+    setStatus("Listening to the shared meeting tab...");
+  } else {
+    setStatus("Listening for your next question...");
+  }
+}
+
 
 /* -------------------------------------------------------
    TRANSCRIPT
 ------------------------------------------------------- */
 
-/*
-  Gemini Live may send transcript text in multiple chunks.
-
-  Example:
-
-  "I've checked the running"
-  "containers, and there"
-  "are currently zero"
-  "Docker containers running."
-
-  We want ONE chat bubble, not four.
-*/
-
-function mergeTranscriptText(current, incoming) {
-  current = String(current || "");
-  incoming = String(incoming || "");
-
-  if (!incoming) {
-    return current;
-  }
-
-  if (!current) {
-    return incoming;
-  }
-
-  /*
-    Handle cumulative transcription.
-
-    Example:
-
-    current:
-      "Docker"
-
-    incoming:
-      "Docker containers"
-
-    In this case incoming already contains current.
-  */
-  if (incoming.startsWith(current)) {
-    return incoming;
-  }
-
-  /*
-    Ignore exact/repeated chunks.
-  */
-  if (current === incoming || current.endsWith(incoming)) {
-    return current;
-  }
-
-  /*
-    Find overlapping text.
-
-    Example:
-
-    current:
-      "Docker containers are"
-
-    incoming:
-      "are running"
-
-    Result:
-      "Docker containers are running"
-  */
-  const maxOverlap = Math.min(current.length, incoming.length);
-
-  for (let i = maxOverlap; i > 0; i--) {
-    const endOfCurrent = current.slice(-i);
-    const startOfIncoming = incoming.slice(0, i);
-
-    if (endOfCurrent === startOfIncoming) {
-      return current + incoming.slice(i);
-    }
-  }
-
-  /*
-    Decide whether we need a space between chunks.
-  */
-  const currentEndsWithSpace = /\s$/.test(current);
-  const incomingStartsWithSpace = /^\s/.test(incoming);
-  const incomingStartsWithPunctuation =
-    /^[,.;!?)}\]]/.test(incoming);
-
-  if (
-    currentEndsWithSpace ||
-    incomingStartsWithSpace ||
-    incomingStartsWithPunctuation
-  ) {
-    return current + incoming;
-  }
-
-  return current + " " + incoming;
-}
-
-
-function addLine(role, text) {
-  if (!text) {
-    return;
-  }
-
+function addBubble(role, speaker, text) {
   clearEmptyState(txEl);
 
-  /*
-    If the same person is still speaking,
-    update the existing bubble.
-  */
-  if (
-    activeTranscriptBubble &&
-    activeTranscriptRole === role
-  ) {
-    const paragraph =
-      activeTranscriptBubble.querySelector("p");
-
-    paragraph.textContent = mergeTranscriptText(
-      paragraph.textContent,
-      text
-    );
-
-    txEl.scrollTop = txEl.scrollHeight;
-
-    return;
-  }
-
-  /*
-    Speaker changed.
-    Create a new conversation bubble.
-  */
   const wrap = document.createElement("div");
 
   wrap.className = `bubble ${role}`;
 
-  const speaker =
-    role === "agent"
-      ? "DevOps Assistant"
-      : captureMode === "meeting"
-        ? "Meeting participant"
-        : "You";
-
   wrap.innerHTML = `
     <div class="meta">
-      <span>
-        ${speaker}
-      </span>
+      <span>${escapeHtml(speaker)}</span>
 
       <span>${timestamp()}</span>
     </div>
@@ -233,8 +179,27 @@ function addLine(role, text) {
 
   txEl.appendChild(wrap);
 
-  activeTranscriptBubble = wrap;
-  activeTranscriptRole = role;
+  txEl.scrollTop = txEl.scrollHeight;
+
+  return wrap;
+}
+
+/*
+  The answer arrives as a stream of small text pieces.
+  They all go into ONE bubble, exactly as received.
+*/
+function appendAnswer(text, provider) {
+  if (!agentBubble) {
+    const label = PROVIDER_LABELS[provider];
+
+    agentBubble = addBubble(
+      "agent",
+      label ? `DevOps Assistant · ${label}` : "DevOps Assistant",
+      ""
+    );
+  }
+
+  agentBubble.querySelector("p").append(text);
 
   txEl.scrollTop = txEl.scrollHeight;
 }
@@ -287,7 +252,7 @@ function addActivity(item) {
       ${
         ok
           ? "Read-only tool completed"
-          : "Tool returned an error"
+          : "Returned an error"
       }
     </div>
 
@@ -308,114 +273,339 @@ function addActivity(item) {
     activityEl.scrollHeight;
 }
 
+function reportError(title, message) {
+  addActivity({
+    title,
+    ok: false,
+    summary: message,
+  });
 
-function escapeHtml(text) {
-  return String(text)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+  addBubble("agent", "VoiceOps", `⚠ ${message}`);
 }
 
 
 /* -------------------------------------------------------
-   ASSISTANT AUDIO PLAYBACK
+   READ ANSWERS ALOUD (browser speech synthesis)
 ------------------------------------------------------- */
 
-function playVoice(buf) {
-  const int16 = new Int16Array(buf);
-
-  const f32 = new Float32Array(
-    int16.length
-  );
-
-  for (
-    let i = 0;
-    i < int16.length;
-    i++
-  ) {
-    f32[i] =
-      int16[i] / 0x8000;
-  }
-
-  /*
-    Gemini output audio is being played
-    as 24 kHz PCM.
-  */
-  const ab = audioCtx.createBuffer(
-    1,
-    f32.length,
-    24000
-  );
-
-  ab
-    .getChannelData(0)
-    .set(f32);
-
-  const src =
-    audioCtx.createBufferSource();
-
-  src.buffer = ab;
-
-  src.connect(
-    audioCtx.destination
-  );
-
-  const now =
-    audioCtx.currentTime;
-
-  if (nextStart < now) {
-    nextStart = now;
-  }
-
-  src.start(nextStart);
-
-  nextStart += ab.duration;
-
-  activeSources.push(src);
-
-  src.onended = () => {
-    activeSources =
-      activeSources.filter(
-        (s) => s !== src
-      );
-
-    if (!activeSources.length) {
-      speaking = false;
-
-      setOrb("listening");
-
-      setStatus(
-        "Listening for your next question..."
-      );
-    }
-  };
-
-  speaking = true;
-
-  setOrb("speaking");
-
-  setStatus(
-    "Assistant is responding..."
+function canSpeak() {
+  return (
+    captureMode !== "meeting" &&
+    speakEnabled &&
+    "speechSynthesis" in window
   );
 }
 
+function speak(text) {
+  const clean = text
+    .replace(/[*_#`>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!clean) {
+    return;
+  }
+
+  const generation = ttsGeneration;
+
+  const utterance = new SpeechSynthesisUtterance(clean);
+
+  const done = () => {
+    ttsUtterances.delete(utterance);
+
+    /* Ignore callbacks from speech that stopVoice() cancelled. */
+    if (generation !== ttsGeneration) {
+      return;
+    }
+
+    ttsPending = Math.max(0, ttsPending - 1);
+
+    settle();
+  };
+
+  utterance.onend = done;
+  utterance.onerror = done;
+
+  /* Chrome can drop the callbacks of an utterance nobody references. */
+  ttsUtterances.add(utterance);
+
+  ttsPending += 1;
+
+  speechSynthesis.speak(utterance);
+}
+
+/*
+  Speak sentence by sentence while the answer is still streaming,
+  instead of waiting for the whole answer.
+*/
+function speakAnswer(delta) {
+  if (!canSpeak()) {
+    return;
+  }
+
+  ttsBuffer += delta;
+
+  const cut = Math.max(
+    ttsBuffer.lastIndexOf(". "),
+    ttsBuffer.lastIndexOf("? "),
+    ttsBuffer.lastIndexOf("! "),
+    ttsBuffer.lastIndexOf("\n")
+  );
+
+  if (cut < 0) {
+    return;
+  }
+
+  speak(ttsBuffer.slice(0, cut + 1));
+
+  ttsBuffer = ttsBuffer.slice(cut + 1);
+}
+
+function flushSpeech() {
+  if (canSpeak()) {
+    speak(ttsBuffer);
+  }
+
+  ttsBuffer = "";
+}
 
 function stopVoice() {
-  activeSources.forEach((source) => {
-    try {
-      source.stop();
-    } catch {}
+  ttsGeneration += 1;
+  ttsPending = 0;
+  ttsBuffer = "";
+  ttsUtterances.clear();
+
+  if ("speechSynthesis" in window) {
+    speechSynthesis.cancel();
+  }
+}
+
+
+/* -------------------------------------------------------
+   SPEECH RECOGNITION (browser speech-to-text)
+------------------------------------------------------- */
+
+/*
+  While an answer is being read aloud the microphone would hear the
+  assistant's own voice and treat it as the next question, so listening
+  pauses until the answer has been spoken.
+*/
+function shouldListen() {
+  if (!started || speechBlocked || !SpeechRecognitionClass) {
+    return false;
+  }
+
+  if (canSpeak() && (ttsPending > 0 || pendingTurns > 0)) {
+    return false;
+  }
+
+  return true;
+}
+
+function syncListening() {
+  if (shouldListen()) {
+    if (!recognition) {
+      startRecognition();
+    }
+  } else if (recognition) {
+    stopRecognition();
+  }
+}
+
+function settle() {
+  syncListening();
+
+  if (pendingTurns === 0 && ttsPending === 0) {
+    showIdle();
+  }
+}
+
+function startRecognition() {
+  const rec = new SpeechRecognitionClass();
+
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = navigator.language || "en-US";
+
+  rec.onresult = (event) => {
+    speechFailures = 0;
+
+    let interim = "";
+
+    for (
+      let i = event.resultIndex;
+      i < event.results.length;
+      i++
+    ) {
+      const result = event.results[i];
+      const text = result[0].transcript.trim();
+
+      if (result.isFinal) {
+        heardText += (heardText && text ? " " : "") + text;
+      } else {
+        interim += " " + text;
+      }
+    }
+
+    interim = interim.trim();
+
+    interimPending = Boolean(interim);
+
+    if (interimPending && pendingTurns === 0) {
+      setStatus(`Hearing: ${interim.slice(-90)}`);
+    }
+
+    armHeardTimer();
+  };
+
+  rec.onerror = (event) => {
+    onSpeechError(event.error);
+  };
+
+  /*
+    The browser ends recognition by itself now and then, sometimes in the
+    middle of a question. Start listening again and let the pause timer
+    decide when the question is complete.
+  */
+  rec.onend = () => {
+    if (recognition !== rec) {
+      return;
+    }
+
+    recognition = null;
+    interimPending = false;
+
+    if (heardText) {
+      armHeardTimer();
+    }
+
+    setTimeout(syncListening, 300);
+  };
+
+  recognition = rec;
+
+  try {
+    if (captureMode === "meeting") {
+      rec.start(captureStream.getAudioTracks()[0]);
+    } else {
+      rec.start();
+    }
+  } catch (err) {
+    recognition = null;
+
+    blockSpeech(
+      `Speech recognition could not start: ${err.message || err}`
+    );
+  }
+}
+
+function stopRecognition() {
+  const rec = recognition;
+
+  recognition = null;
+
+  if (!rec) {
+    return;
+  }
+
+  rec.onresult = null;
+  rec.onerror = null;
+  rec.onend = null;
+
+  try {
+    rec.abort();
+  } catch {}
+}
+
+function armHeardTimer() {
+  clearTimeout(heardTimer);
+
+  heardTimer = setTimeout(() => {
+
+    /* Still mid-sentence: wait for the browser to finalize it. */
+    if (interimPending && recognition) {
+      armHeardTimer();
+      return;
+    }
+
+    flushHeard();
+
+  }, speechPauseMs);
+}
+
+function flushHeard() {
+  clearTimeout(heardTimer);
+
+  const text = heardText.trim();
+
+  heardText = "";
+
+  if (text.length < 3) {
+    return;
+  }
+
+  sendQuestion(
+    text,
+    captureMode,
+    captureMode === "meeting" ? "Meeting participant" : "You"
+  );
+}
+
+function onSpeechError(code) {
+
+  /* Silence, or our own stop: recognition simply restarts. */
+  if (code === "no-speech" || code === "aborted") {
+    return;
+  }
+
+  if (code === "not-allowed" || code === "service-not-allowed") {
+    blockSpeech(
+      captureMode === "meeting"
+        ? "The browser blocked speech recognition for the shared tab."
+        : "Microphone permission was denied."
+    );
+    return;
+  }
+
+  if (code === "audio-capture") {
+    blockSpeech(
+      captureMode === "meeting"
+        ? "The shared tab has no audio to listen to."
+        : "No microphone was detected."
+    );
+    return;
+  }
+
+  if (code === "language-not-supported") {
+    blockSpeech(
+      `The browser cannot recognize speech in ${navigator.language}.`
+    );
+    return;
+  }
+
+  speechFailures += 1;
+
+  if (speechFailures >= MAX_SPEECH_FAILURES) {
+    blockSpeech(
+      code === "network"
+        ? "The browser's speech service cannot be reached from this network. Microsoft Edge uses a different speech service and may work."
+        : `Speech recognition keeps failing (${code}).`
+    );
+  }
+}
+
+function blockSpeech(reason) {
+  speechBlocked = true;
+
+  stopRecognition();
+
+  addActivity({
+    title: "Speech recognition",
+    ok: false,
+    summary: `${reason} You can still type questions in the box under the conversation.`,
   });
 
-  activeSources = [];
-
-  nextStart = 0;
-
-  speaking = false;
-
-  setOrb("listening");
-
-  setStatus("Listening...");
+  showIdle();
 }
 
 
@@ -423,215 +613,236 @@ function stopVoice() {
    WEBSOCKET CONNECTION
 ------------------------------------------------------- */
 
-function connect() {
-  const proto =
-    location.protocol === "https:"
-      ? "wss"
-      : "ws";
+function ensureSocket() {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    return Promise.resolve();
+  }
 
-  ws = new WebSocket(
-    `${proto}://${location.host}/ws?mode=${captureMode}`
-  );
+  if (socketReady) {
+    return socketReady;
+  }
 
-  ws.binaryType = "arraybuffer";
+  socketReady = new Promise((resolve, reject) => {
+    const proto =
+      location.protocol === "https:"
+        ? "wss"
+        : "ws";
 
-
-  /* Connection opened */
-
-  ws.onopen = () => {
-    setConnection(true);
-
-    setStatus(
-      captureMode === "meeting"
-        ? "Listening to the shared meeting tab. Answers appear below."
-        : "Live session connected. Speak now."
+    const socket = new WebSocket(
+      `${proto}://${location.host}/ws`
     );
 
-    setOrb("listening");
+    let opened = false;
 
-    talkBtn.textContent =
-      "● Live session active";
+    ws = socket;
 
-    talkBtn.disabled = true;
-  };
+    socket.onopen = () => {
+      opened = true;
+      socketReady = null;
 
+      setConnection(true);
 
-  /* Connection closed */
+      resolve();
+    };
 
-  ws.onclose = () => {
-    setConnection(false);
+    socket.onmessage = onServerMessage;
 
-    setStatus(
-      "Connection dropped. Refresh the page to start again."
-    );
+    socket.onerror = (error) => {
+      console.error("WebSocket error:", error);
+    };
 
-    setOrb("idle");
-
-    started = false;
-  };
-
-
-  /* Incoming message */
-
-  ws.onmessage = (evt) => {
-
-    /*
-      Binary data = assistant voice audio
-    */
-
-    if (
-      typeof evt.data !== "string"
-    ) {
-
-      /*
-        Meeting mode is text-only. Never play audio back:
-        it would be picked up by the call.
-      */
-
-      if (captureMode !== "meeting") {
-        playVoice(evt.data);
+    socket.onclose = () => {
+      if (ws !== socket) {
+        return;
       }
 
-      return;
-    }
+      ws = null;
+      socketReady = null;
+      pendingTurns = 0;
+      agentBubble = null;
 
+      setConnection(false);
+
+      if (!opened) {
+        reject(
+          new Error("Could not connect to the VoiceOps server.")
+        );
+        return;
+      }
+
+      if (started) {
+        stopSession(
+          "Connection dropped. Start the session again to reconnect."
+        );
+      } else {
+        setStatus("Connection dropped.");
+        setOrb("idle");
+      }
+    };
+  });
+
+  return socketReady;
+}
+
+function closeSocket() {
+  const socket = ws;
+
+  ws = null;
+  socketReady = null;
+  pendingTurns = 0;
+  agentBubble = null;
+
+  if (socket) {
 
     /*
-      JSON event
+      Detach handlers first so the close does not report
+      itself as a dropped connection.
     */
 
-    let m;
+    socket.onclose = null;
+    socket.onmessage = null;
+    socket.onerror = null;
 
     try {
-      m = JSON.parse(evt.data);
-    } catch (error) {
-      console.error(
-        "Invalid WebSocket message:",
-        evt.data
-      );
+      socket.close();
+    } catch {}
+  }
 
-      return;
-    }
+  setConnection(false);
+}
 
+function onServerMessage(evt) {
+  if (typeof evt.data !== "string") {
+    return;
+  }
 
-    /* Transcript */
+  let m;
 
-    if (m.type === "transcript") {
-
-      if (m.role === "user") {
-
-        setOrb("thinking");
-
-        setStatus(
-          captureMode === "meeting"
-            ? "Question heard. Preparing an answer..."
-            : "Processing your request..."
-        );
-
-        addLine(
-          "you",
-          m.text
-        );
-
-      } else {
-
-        addLine(
-          "agent",
-          m.text
-        );
-
-        if (captureMode === "meeting") {
-          setOrb("speaking");
-
-          setStatus(
-            "Answer ready below."
-          );
-        }
-
-      }
-
-      return;
-    }
+  try {
+    m = JSON.parse(evt.data);
+  } catch (error) {
+    console.error("Invalid WebSocket message:", evt.data);
+    return;
+  }
 
 
-    /*
-      Turn finished. Close the current bubble so the next
-      question and answer start fresh ones.
-    */
+  /* A piece of the streamed answer */
 
-    if (m.type === "turn_complete") {
+  if (m.type === "transcript") {
 
-      activeTranscriptBubble = null;
-      activeTranscriptRole = null;
-
-      if (captureMode === "meeting") {
-        setOrb("listening");
-
-        setStatus(
-          "Listening to the shared meeting tab..."
-        );
-      }
-
-      return;
-    }
-
-
-    /* Tool result */
-
-    if (m.type === "tool_result") {
-
-      addActivity(m);
-
-      return;
-    }
-
-
-    /* User interrupted assistant */
-
-    if (m.type === "interrupted") {
-
-      stopVoice();
-
-      return;
-    }
-
-
-    /* Error */
-
-    if (m.type === "error") {
-
-      addActivity({
-        title: "Application error",
-        ok: false,
-        summary:
-          m.message ||
-          "Unknown application error",
-      });
+    if (!agentBubble) {
+      setOrb("speaking");
 
       setStatus(
-        "Error occurred. Check logs or try again."
+        canSpeak()
+          ? "Assistant is responding. Untick \"Speak answers\" to silence it."
+          : "Answer is appearing below."
       );
-
-      return;
     }
 
-  };
+    appendAnswer(m.text, m.provider);
+
+    speakAnswer(m.text);
+
+    return;
+  }
 
 
-  ws.onerror = (error) => {
+  /*
+    Answer finished. Close the current bubble so the next
+    question and answer start fresh ones.
+  */
 
-    console.error(
-      "WebSocket error:",
-      error
+  if (m.type === "turn_complete") {
+
+    agentBubble = null;
+
+    pendingTurns = Math.max(0, pendingTurns - 1);
+
+    flushSpeech();
+
+    settle();
+
+    return;
+  }
+
+
+  /* Tool result */
+
+  if (m.type === "tool_result") {
+    addActivity(m);
+    return;
+  }
+
+
+  /* Error */
+
+  if (m.type === "error") {
+    reportError(
+      "Application error",
+      m.message || "Unknown application error"
     );
-
-  };
+  }
 }
 
 
 /* -------------------------------------------------------
-   AUDIO CAPTURE
+   ASK A QUESTION
 ------------------------------------------------------- */
+
+/*
+  `mode` picks the answer style on the backend:
+  "meeting" for questions heard on a call, "mic" for the user's own.
+*/
+async function sendQuestion(text, mode, speaker) {
+  addBubble("you", speaker, text);
+
+  /* A new question cuts off anything still being read out. */
+  stopVoice();
+
+  try {
+    await ensureSocket();
+  } catch (err) {
+    reportError("Connection error", err.message || String(err));
+    return;
+  }
+
+  pendingTurns += 1;
+
+  ws.send(
+    JSON.stringify({
+      type: "user_text",
+      text,
+      mode,
+      provider: providerSelect ? providerSelect.value : "claude",
+    })
+  );
+
+  setOrb("thinking");
+
+  setStatus(
+    mode === "meeting"
+      ? "Question heard. Preparing an answer..."
+      : "Processing your request..."
+  );
+
+  syncListening();
+}
+
+
+/* -------------------------------------------------------
+   MEETING TAB CAPTURE
+------------------------------------------------------- */
+
+function chromiumMajor() {
+  const brands = navigator.userAgentData?.brands || [];
+
+  const chromium = brands.find(
+    (item) => item.brand === "Chromium"
+  );
+
+  return chromium ? Number(chromium.version) : null;
+}
 
 /*
   Capture the audio of a shared browser tab.
@@ -645,9 +856,25 @@ function connect() {
 
 async function getMeetingStream() {
 
-  if (!navigator.mediaDevices?.getDisplayMedia) {
+  if (
+    !navigator.mediaDevices?.getDisplayMedia ||
+    !SpeechRecognitionClass
+  ) {
     throw new Error(
-      "This browser cannot capture tab audio. Use Chrome or Edge on desktop."
+      "This browser cannot listen to a shared tab. Use Chrome or Edge on desktop."
+    );
+  }
+
+  /*
+    Older browsers ignore the tab track and would silently listen to the
+    microphone instead, which meeting mode must never do.
+  */
+
+  const major = chromiumMajor();
+
+  if (major !== null && major < MIN_CHROMIUM_FOR_TAB_SPEECH) {
+    throw new Error(
+      "This browser version cannot transcribe a shared tab. Update Chrome or Edge."
     );
   }
 
@@ -662,8 +889,6 @@ async function getMeetingStream() {
       video: true,
 
       audio: {
-
-        channelCount: 2,
 
         /*
           The tab stream is already clean, processed call audio.
@@ -680,11 +905,7 @@ async function getMeetingStream() {
     });
 
 
-  const audioTracks =
-    stream.getAudioTracks();
-
-
-  if (!audioTracks.length) {
+  if (!stream.getAudioTracks().length) {
 
     stream
       .getTracks()
@@ -707,7 +928,7 @@ async function getMeetingStream() {
 
       track.addEventListener(
         "ended",
-        stopSession
+        () => stopSession("Tab sharing ended.")
       );
 
     });
@@ -716,194 +937,22 @@ async function getMeetingStream() {
   return stream;
 }
 
+function releaseCapture() {
+  if (!captureStream) {
+    return;
+  }
 
-async function getMicStream() {
+  captureStream
+    .getTracks()
+    .forEach((track) => {
 
-  return navigator.mediaDevices
-    .getUserMedia({
-
-      audio: {
-
-        channelCount: 1,
-
-        echoCancellation: true,
-
-        noiseSuppression: true,
-
-        autoGainControl: true,
-
-      },
+      try {
+        track.stop();
+      } catch {}
 
     });
-}
 
-
-async function startCapture() {
-
-  const AudioContextClass =
-    window.AudioContext ||
-    window.webkitAudioContext;
-
-  if (!AudioContextClass) {
-    throw new Error(
-      "Web Audio API is not supported by this browser."
-    );
-  }
-
-
-  audioCtx =
-    new AudioContextClass();
-
-
-  /*
-    Resume context if browser created it
-    in suspended state.
-  */
-
-  if (
-    audioCtx.state === "suspended"
-  ) {
-    await audioCtx.resume();
-  }
-
-
-  /*
-    Load PCM processor.
-  */
-
-  if (!audioCtx.audioWorklet) {
-    throw new Error(
-      "AudioWorklet is not available. Use localhost or HTTPS."
-    );
-  }
-
-  await audioCtx.audioWorklet.addModule(
-    "/pcm-processor.js"
-  );
-
-
-  /*
-    Request the audio source for the selected mode.
-  */
-
-  if (captureMode === "meeting") {
-
-    captureStream = await getMeetingStream();
-
-    micStream = null;
-
-  } else {
-
-    micStream = await getMicStream();
-
-    captureStream = micStream;
-
-  }
-
-
-  console.log(
-    "AudioContext sample rate:",
-    audioCtx.sampleRate
-  );
-
-
-  const audioTrack =
-    captureStream.getAudioTracks()[0];
-
-  if (audioTrack) {
-    console.log(
-      "Capture settings:",
-      captureMode,
-      audioTrack.getSettings()
-    );
-  }
-
-
-  /*
-    Capture source → AudioWorklet
-  */
-
-  const source =
-    audioCtx.createMediaStreamSource(
-      captureStream
-    );
-
-
-  workletNode =
-    new AudioWorkletNode(
-      audioCtx,
-      "pcm-processor",
-      {
-
-        /*
-          Tab audio is usually stereo; downmix to mono
-          before the processor resamples to 16 kHz.
-        */
-        channelCount: 1,
-
-        channelCountMode: "explicit",
-
-        channelInterpretation: "speakers",
-
-      }
-    );
-
-
-  workletNode.port.onmessage = (e) => {
-
-    /*
-      Send PCM audio to backend.
-    */
-
-    if (
-      ws &&
-      ws.readyState ===
-        WebSocket.OPEN
-    ) {
-      ws.send(
-        e.data.pcm
-      );
-    }
-
-
-    /*
-      Barge-in detection.
-
-      If user starts speaking while
-      assistant is speaking,
-      stop assistant playback.
-
-      Meeting mode never plays audio, so there is
-      nothing to barge into.
-    */
-
-    if (
-      captureMode !== "meeting" &&
-      e.data.rms >= BARGE_RMS &&
-      speaking
-    ) {
-      stopVoice();
-    }
-
-  };
-
-
-  source.connect(
-    workletNode
-  );
-
-
-  /*
-    Required to keep AudioWorklet active
-    in some browsers.
-
-    pcm-processor.js should output silence
-    so microphone audio is not played back.
-  */
-
-  workletNode.connect(
-    audioCtx.destination
-  );
+  captureStream = null;
 }
 
 
@@ -914,10 +963,9 @@ async function startCapture() {
 async function go() {
 
   if (started) {
+    stopSession();
     return;
   }
-
-  started = true;
 
   captureMode =
     sourceSelect && sourceSelect.value === "mic"
@@ -936,7 +984,7 @@ async function go() {
   setStatus(
     captureMode === "meeting"
       ? "Pick the Google Meet / Teams tab and enable \"Also share tab audio\"..."
-      : "Preparing microphone and real-time session..."
+      : "Starting the session..."
   );
 
   setOrb("thinking");
@@ -944,13 +992,15 @@ async function go() {
 
   try {
 
-    await startCapture();
+    if (captureMode === "meeting") {
+      captureStream = await getMeetingStream();
+    }
 
-    connect();
+    await ensureSocket();
 
   } catch (err) {
 
-    started = false;
+    releaseCapture();
 
     talkBtn.disabled = false;
 
@@ -958,65 +1008,50 @@ async function go() {
       sourceSelect.disabled = false;
     }
 
-    talkBtn.textContent =
-      captureMode === "meeting"
-        ? "🖥 Share meeting tab"
-        : "🎙 Start Live Session";
+    talkBtn.textContent = startLabel();
 
     setOrb("idle");
 
-
-    /*
-      Display a more useful error instead
-      of always blaming microphone permission.
-    */
-
-    if (
+    setStatus(
       err.name === "NotAllowedError"
-    ) {
-
-      setStatus(
-        captureMode === "meeting"
-          ? "Tab sharing was cancelled or denied."
-          : "Microphone permission was denied."
-      );
-
-    } else if (
-      err.name === "NotFoundError"
-    ) {
-
-      setStatus(
-        "No microphone was detected."
-      );
-
-    } else {
-
-      setStatus(
-        "Could not start the live session. Check diagnostics."
-      );
-
-    }
-
-
-    addActivity({
-
-      title: "Startup error",
-
-      ok: false,
-
-      summary:
-        err.message ||
-        String(err),
-
-    });
-
-
-    console.error(
-      "Startup error:",
-      err
+        ? "Tab sharing was cancelled or denied."
+        : "Could not start the live session. Check tool activity below."
     );
 
+    addActivity({
+      title: "Startup error",
+      ok: false,
+      summary: err.message || String(err),
+    });
+
+    console.error("Startup error:", err);
+
+    return;
   }
+
+
+  started = true;
+  speechBlocked = false;
+  speechFailures = 0;
+  heardText = "";
+
+  talkBtn.disabled = false;
+  talkBtn.textContent = "⏹ Stop session";
+
+  if (sourceSelect) {
+    sourceSelect.disabled = false;
+  }
+
+  if (!SpeechRecognitionClass) {
+    blockSpeech(
+      "This browser has no speech recognition. Use Chrome or Edge to talk to the assistant."
+    );
+    return;
+  }
+
+  syncListening();
+
+  showIdle();
 }
 
 
@@ -1024,7 +1059,7 @@ async function go() {
    STOP SESSION
 ------------------------------------------------------- */
 
-function stopSession() {
+function stopSession(message = "Session stopped.") {
 
   if (!started) {
     return;
@@ -1032,79 +1067,26 @@ function stopSession() {
 
   started = false;
 
+  stopRecognition();
+
+  clearTimeout(heardTimer);
+
+  heardText = "";
+  interimPending = false;
+
   stopVoice();
 
+  releaseCapture();
 
-  if (captureStream) {
-
-    captureStream
-      .getTracks()
-      .forEach((track) => {
-
-        try {
-          track.stop();
-        } catch {}
-
-      });
-
-    captureStream = null;
-    micStream = null;
-  }
-
-
-  if (workletNode) {
-
-    try {
-      workletNode.disconnect();
-    } catch {}
-
-    workletNode = null;
-  }
-
-
-  if (audioCtx) {
-
-    audioCtx
-      .close()
-      .catch(() => {});
-
-    audioCtx = null;
-  }
-
-
-  if (ws) {
-
-    /*
-      Detach handlers first so the close does not report
-      itself as a dropped connection.
-    */
-
-    ws.onclose = null;
-    ws.onmessage = null;
-    ws.onerror = null;
-
-    try {
-      ws.close();
-    } catch {}
-
-    ws = null;
-  }
-
-
-  setConnection(false);
+  closeSocket();
 
   setOrb("idle");
 
-  setStatus(
-    "Session stopped."
-  );
+  setStatus(message);
 
   talkBtn.disabled = false;
 
-  talkBtn.textContent =
-    captureMode === "meeting"
-      ? "🖥 Share meeting tab"
-      : "🎙 Start Live Session";
+  talkBtn.textContent = startLabel();
 
   if (sourceSelect) {
     sourceSelect.disabled = false;
@@ -1118,7 +1100,7 @@ function stopSession() {
 
 talkBtn.addEventListener(
   "click",
-  go
+  () => go()
 );
 
 
@@ -1133,29 +1115,165 @@ if (sourceSelect) {
     const meeting =
       sourceSelect.value !== "mic";
 
-    talkBtn.textContent = meeting
-      ? "🖥 Share meeting tab"
-      : "🎙 Start Live Session";
+    captureMode = meeting
+      ? "meeting"
+      : "mic";
+
+    if (speakToggle) {
+      if (meeting) {
+        speakToggle.checked = false;
+        speakToggle.disabled = true;
+      } else {
+        speakToggle.disabled = false;
+        speakToggle.checked = true;
+      }
+
+      speakEnabled = speakToggle.checked;
+    }
+
+    talkBtn.textContent = startLabel();
 
     setStatus(
       meeting
         ? "Meeting mode: only the shared tab is heard. Your microphone is never used."
-        : "Microphone mode: the assistant hears you and replies with voice."
+        : "Microphone mode: the assistant hears you and can read answers aloud."
     );
   };
 
   sourceSelect.addEventListener(
     "change",
-    applySourceLabel
+    async () => {
+      const wasRunning = started;
+
+      if (wasRunning) {
+        stopSession();
+      }
+
+      applySourceLabel();
+
+      if (wasRunning) {
+        setStatus(
+          "Switching source and reconnecting..."
+        );
+
+        await go();
+      }
+    }
   );
 
   applySourceLabel();
 }
 
+if (speakToggle) {
+  speakToggle.addEventListener(
+    "change",
+    () => {
+      speakEnabled = Boolean(speakToggle.checked);
+
+      if (!speakEnabled) {
+        stopVoice();
+
+        setStatus(
+          "Speak is off. Answers will be shown as text only."
+        );
+      }
+
+      syncListening();
+    }
+  );
+
+  speakEnabled = Boolean(speakToggle.checked);
+}
+
 
 /* -------------------------------------------------------
-   SUGGESTED PROMPTS
+   WAIT-AFTER-SPEECH SLIDER
 ------------------------------------------------------- */
+
+const pauseRange = $("pauseRange");
+const pauseValue = $("pauseValue");
+
+if (pauseRange) {
+
+  const applyPause = () => {
+    const seconds = Math.min(
+      10,
+      Math.max(1, Number(pauseRange.value) || DEFAULT_PAUSE_SECONDS)
+    );
+
+    speechPauseMs = seconds * 1000;
+
+    if (pauseValue) {
+      pauseValue.textContent = String(seconds);
+    }
+  };
+
+  /* Remember the setting between visits. */
+
+  try {
+    const saved = localStorage.getItem("voiceops.pauseSeconds");
+
+    if (saved) {
+      pauseRange.value = saved;
+    }
+  } catch {}
+
+  pauseRange.addEventListener(
+    "input",
+    () => {
+      applyPause();
+
+      try {
+        localStorage.setItem(
+          "voiceops.pauseSeconds",
+          pauseRange.value
+        );
+      } catch {}
+    }
+  );
+
+  applyPause();
+}
+
+
+/* -------------------------------------------------------
+   AI MODEL SELECTOR
+------------------------------------------------------- */
+
+if (providerSelect) {
+  providerSelect.addEventListener(
+    "change",
+    () => {
+      setStatus(
+        `${PROVIDER_LABELS[providerSelect.value]} will answer the next question.`
+      );
+    }
+  );
+}
+
+
+/* -------------------------------------------------------
+   TYPED QUESTIONS AND SUGGESTED PROMPTS
+------------------------------------------------------- */
+
+if (askForm) {
+  askForm.addEventListener(
+    "submit",
+    (event) => {
+      event.preventDefault();
+
+      const text = askInput.value.trim();
+
+      if (!text) {
+        return;
+      }
+
+      askInput.value = "";
+
+      sendQuestion(text, "mic", "You");
+    }
+  );
+}
 
 document
   .querySelectorAll(".chip")
@@ -1164,11 +1282,7 @@ document
     btn.addEventListener(
       "click",
       () => {
-
-        setStatus(
-          `Suggested prompt: “${btn.dataset.prompt}” — speak it after starting the session.`
-        );
-
+        sendQuestion(btn.dataset.prompt, "mic", "You");
       }
     );
 

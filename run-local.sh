@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ ! -f .env ]; then
-  echo "Missing .env. Run: cp .env.example .env, then add GOOGLE_API_KEY."
+  echo "Missing .env. Create it from the template in README.md (Configure the application) and add your Claude and/or Copilot token."
   exit 1
 fi
 

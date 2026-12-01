@@ -2,26 +2,26 @@
 
 ## Prerequisites
 
-- Python 3.11
+- Python 3.11 or newer
 - `uv` recommended
 - Internet connection
-- Gemini API key
-- Chrome, Edge, or another modern browser
+- An Anthropic API key (Claude Haiku) and/or a GitHub Copilot token and URL
+- Current Chrome or Edge
 - Microphone
 - Headphones recommended
 
 ## 1. Configure the environment
 
-From the project root:
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` and set:
+Create `.env` in the project root using the template in the README section
+"Configure the application", then set at least one model:
 
 ```env
-GOOGLE_API_KEY=your_actual_key
+# Claude Haiku
+ANTHROPIC_API_KEY=your_actual_key
+
+# GitHub Copilot
+COPILOT_API_URL=https://api.githubcopilot.com
+COPILOT_TOKEN=your_actual_token
 ```
 
 Do not commit `.env`.
@@ -65,6 +65,10 @@ Health endpoint:
 ```text
 http://localhost:8000/api/health
 ```
+
+For the optional Windows capture-protected desktop window, see
+[Windows screen-sharing privacy](../README.md#windows-screen-sharing-privacy).
+The normal browser window is not protected from full-screen sharing.
 
 ## 4. Demo prompts
 

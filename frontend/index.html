@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
 
-  <title>DevOps Shack · VoiceOps AI</title>
+  <title>DevOps prashanth · VoiceOps AI</title>
 
   <style>
     /* =========================================================
@@ -1007,6 +1007,57 @@
     }
 
 
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+
+      gap: 10px;
+
+      padding: 10px 12px;
+
+      border-radius: 12px;
+
+      border: 1px solid var(--line, rgba(255, 255, 255, 0.14));
+
+      background: rgba(255, 255, 255, 0.03);
+    }
+
+
+    .toggle-row label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-2);
+    }
+
+
+    .toggle-row input[type="checkbox"] {
+      width: 17px;
+      height: 17px;
+
+      accent-color: var(--blue);
+
+      cursor: pointer;
+    }
+
+
+    .toggle-row input[type="range"] {
+      flex: 0 1 150px;
+
+      min-width: 90px;
+
+      accent-color: var(--blue);
+
+      cursor: pointer;
+    }
+
+
+    .toggle-row input[type="checkbox"]:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+
     .btn {
       position: relative;
 
@@ -1123,9 +1174,81 @@
       grid-template-rows:
         auto
         auto
-        1fr;
+        1fr
+        auto;
 
       padding: 25px;
+    }
+
+
+    .ask-row {
+      display: flex;
+
+      gap: 10px;
+
+      margin-top: 14px;
+
+      padding-top: 14px;
+
+      border-top:
+        1px solid
+        rgba(15, 23, 42, 0.05);
+    }
+
+
+    .ask-input {
+      flex: 1;
+
+      min-width: 0;
+
+      padding: 12px 14px;
+
+      border-radius: 14px;
+
+      border:
+        1px solid
+        var(--border);
+
+      background: var(--surface-solid);
+
+      color: var(--text);
+
+      font: inherit;
+      font-size: 13px;
+    }
+
+
+    .ask-input:focus {
+      outline:
+        2px solid
+        rgba(37, 99, 235, 0.22);
+
+      border-color: var(--border-strong);
+    }
+
+
+    .ask-send {
+      flex: 0 0 auto;
+
+      padding: 0 20px;
+
+      border: 0;
+
+      border-radius: 14px;
+
+      cursor: pointer;
+
+      color: white;
+
+      font-size: 12px;
+      font-weight: 850;
+
+      background:
+        linear-gradient(
+          135deg,
+          var(--blue),
+          var(--blue-2)
+        );
     }
 
 
@@ -1906,6 +2029,12 @@
 
   <div class="app-shell">
 
+    <div id="desktopWarning" hidden style="margin: 16px 0; padding: 14px; border: 1px solid #d97706; border-radius: 12px; background: #fffbeb; color: #78350f;">
+      Only the Windows desktop window requests capture protection. Test it with
+      your meeting app before sharing sensitive content. Meeting-tab audio and
+      speech recognition may not work in this window; typed questions are available.
+    </div>
+
     <!-- =====================================================
          TOP NAV
     ====================================================== -->
@@ -1919,7 +2048,7 @@
         </div>
 
         <div class="brand-copy">
-          <strong>DevOps Shack</strong>
+          <strong>DevOps prashanth</strong>
           <span>VoiceOps AI Assistant</span>
         </div>
 
@@ -2051,6 +2180,28 @@
 
           <label
             class="status-label"
+            for="provider"
+          >
+            AI model
+          </label>
+
+          <select
+            id="provider"
+            class="source-select"
+          >
+
+            <option value="claude" selected>
+              Claude Haiku
+            </option>
+
+            <option value="copilot">
+              GitHub Copilot
+            </option>
+
+          </select>
+
+          <label
+            class="status-label"
             for="sourceMode"
           >
             Audio source
@@ -2071,6 +2222,33 @@
 
           </select>
 
+          <div class="toggle-row">
+            <label for="pauseRange">
+              Wait after speaker stops:
+              <span id="pauseValue">3</span> s
+            </label>
+
+            <input
+              id="pauseRange"
+              type="range"
+              min="1"
+              max="10"
+              step="0.5"
+              value="3"
+            />
+          </div>
+
+          <div class="toggle-row">
+            <label for="speakToggle">
+              Speak answers (AI voice)
+            </label>
+
+            <input
+              id="speakToggle"
+              type="checkbox"
+            />
+          </div>
+
           <button
             id="talk"
             class="btn"
@@ -2085,7 +2263,9 @@
             <strong>Also share tab audio</strong>.
             Only that tab is heard — your microphone is
             never used and nothing is spoken back into
-            the call.
+            the call. Speech is turned into text by the
+            browser (Chrome or Edge), then answered by
+            the AI model selected above.
           </div>
 
         </div>
@@ -2191,10 +2371,37 @@
 
           <div class="empty">
             Your conversation will appear here
-            once the live voice session begins.
+            once the live voice session begins,
+            or as soon as you type a question below.
           </div>
 
         </div>
+
+
+        <!-- Typed question -->
+
+        <form
+          id="askForm"
+          class="ask-row"
+        >
+
+          <input
+            id="askInput"
+            class="ask-input"
+            type="text"
+            autocomplete="off"
+            placeholder="Or type a question and press Enter"
+            aria-label="Type a question"
+          />
+
+          <button
+            class="ask-send"
+            type="submit"
+          >
+            Ask
+          </button>
+
+        </form>
 
       </section>
 
@@ -2328,7 +2535,7 @@
     <footer class="app-footer">
 
       <div class="footer-brand">
-        DevOps Shack · VoiceOps AI
+        DevOps prashanth · VoiceOps AI
       </div>
 
       <div>
